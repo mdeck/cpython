@@ -350,6 +350,9 @@ typedef struct {
 #ifdef MS_WINDOWS
     int quickack;
 #endif
+#ifdef __linux__
+    uint8_t poll_first;        /* Advisory hint for timed stream writes. */
+#endif
 } PySocketSockObject;
 
 /* --- C API ----------------------------------------------------*/

@@ -934,6 +934,10 @@ internal_select(PySocketSockObject *s, int writing, PyTime_t interval,
     return 0;
 }
 
+#if defined(__linux__) && defined(MSG_DONTWAIT)
+static int sock_try_send_impl(PySocketSockObject *, void *);
+#endif
+
 /* Call a socket function.
 
    On error, raise an exception and return -1 if err is set, or fill err and
@@ -973,6 +977,15 @@ sock_call_ex(PySocketSockObject *s,
     /* outer loop to retry select() when select() is interrupted by a signal
        or to retry select()+sock_func() on false positive (see above) */
     while (1) {
+#if defined(__linux__) && defined(MSG_DONTWAIT)
+        /* Charge the first send to the same deadline as any later poll.
+           On EAGAIN, the next iteration uses the normal readiness path. */
+        if (has_timeout && !deadline_initialized && sock_func == sock_try_send_impl) {
+            deadline = _PyDeadline_Init(timeout);
+            deadline_initialized = 1;
+        }
+        else
+#endif
         /* For connect(), poll even for blocking socket. The connection
            runs asynchronously. */
         if (has_timeout || connect) {
@@ -1099,6 +1112,9 @@ init_sockobject(socket_state *state, PySocketSockObject *s,
                 SOCKET_T fd, int family, int type, int proto)
 {
     set_sock_fd(s, fd);
+#ifdef __linux__
+    _Py_atomic_store_uint8_relaxed(&s->poll_first, 0);
+#endif
     s->sock_family = family;
 
     s->sock_type = type;
@@ -4670,6 +4686,45 @@ sock_send_impl(PySocketSockObject *s, void *data)
     return (ctx->result >= 0);
 }
 
+#if defined(__linux__) && defined(MSG_DONTWAIT)
+static int
+sock_try_send_impl(PySocketSockObject *s, void *data)
+{
+    struct sock_send *ctx = data;
+    /* Another descriptor may have changed the shared blocking mode. */
+    ctx->flags |= MSG_DONTWAIT;
+    return sock_send_impl(s, data);
+}
+#endif
+
+static int
+sock_send_call(PySocketSockObject *s, struct sock_send *ctx, PyTime_t timeout,
+               int first)
+{
+    int (*func)(PySocketSockObject *, void *) = sock_send_impl;
+#if defined(__linux__) && defined(MSG_DONTWAIT)
+    if (first && timeout > 0 && ctx->len > 0 && ctx->flags == 0 &&
+        s->sock_type == SOCK_STREAM &&
+        (s->sock_family == AF_INET || s->sock_family == AF_INET6 ||
+         s->sock_family == AF_UNIX)) {
+        /* A stale hint can only change whether we poll before sending. */
+        int poll_first = _Py_atomic_load_uint8_relaxed(&s->poll_first);
+        if (!poll_first) {
+            func = sock_try_send_impl;
+        }
+        int rc = sock_call_ex(s, 1, func, ctx, 0, NULL, timeout);
+        /* A successful retry after EAGAIN already waited for space.
+           Predict pressure only after a short first write or failure. */
+        int next = rc < 0 || ctx->result < ctx->len;
+        if (next != poll_first) {
+            _Py_atomic_store_uint8_relaxed(&s->poll_first, next);
+        }
+        return rc;
+    }
+#endif
+    return sock_call_ex(s, 1, func, ctx, 0, NULL, timeout);
+}
+
 /*[clinic input]
 _socket.socket.send
     self as s: self(type="PySocketSockObject *")
@@ -4697,7 +4752,7 @@ _socket_socket_send_impl(PySocketSockObject *s, Py_buffer *pbuf, int flags)
     ctx.buf = pbuf->buf;
     ctx.len = pbuf->len;
     ctx.flags = flags;
-    if (sock_call(s, 1, sock_send_impl, &ctx) < 0) {
+    if (sock_send_call(s, &ctx, s->sock_timeout, 1) < 0) {
         return NULL;
     }
 
@@ -4762,7 +4817,8 @@ _socket_socket_sendall_impl(PySocketSockObject *s, Py_buffer *pbuf,
         ctx.buf = buf;
         ctx.len = len;
         ctx.flags = flags;
-        if (sock_call_ex(s, 1, sock_send_impl, &ctx, 0, NULL, timeout) < 0)
+        /* After a partial write, wait for space before retrying. */
+        if (sock_send_call(s, &ctx, timeout, buf == pbuf->buf) < 0)
             goto done;
         n = ctx.result;
         assert(n >= 0);

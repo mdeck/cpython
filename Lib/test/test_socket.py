@@ -1902,6 +1902,29 @@ class GeneralModuleTests(unittest.TestCase):
             c.close()
             s.close()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux socket buffers")
+    def test_timed_send_after_backpressure(self):
+        # Exercise both an initially full buffer and recovery after a short
+        # first write. No reader runs until the timeout has expired.
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+            sender.settimeout(support.SHORT_TIMEOUT)
+            receiver.settimeout(support.SHORT_TIMEOUT)
+            data = bytes(range(256)) * 1024
+            sent = sender.send(data)
+            self.assertGreater(sent, 0)
+            self.assertLess(sent, len(data))
+            sender.settimeout(0.01)
+            with self.assertRaises(TimeoutError):
+                sender.sendall(b"blocked")
+            self.assertEqual(receiver.recv(sent, socket.MSG_WAITALL), data[:sent])
+
+            sender.settimeout(support.SHORT_TIMEOUT)
+            sender.sendall(b"first")
+            sender.sendall(b"second")
+            self.assertEqual(receiver.recv(11, socket.MSG_WAITALL), b"firstsecond")
+
     def test_sendall_interrupted(self):
         self.check_sendall_interrupted(False)
 

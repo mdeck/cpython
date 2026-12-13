@@ -1,0 +1,3 @@
+On Linux, :meth:`socket.socket.send` and :meth:`socket.socket.sendall`
+can skip the initial readiness check for timed stream writes when the
+previous write completed in full.
