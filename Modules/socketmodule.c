@@ -946,9 +946,9 @@ static int sock_try_send_impl(PySocketSockObject *, void *);
 
    On success, return 0, and set err to 0 if err is set.
 
-   If the socket has a timeout, wait until the socket is ready before calling
-   the function: wait until the socket is writable if writing is nonzero, wait
-   until the socket received data otherwise.
+   For timed operations, wait for the socket to be writable if writing is
+   nonzero, or readable otherwise. On Linux, sock_try_send_impl() attempts
+   the first write before waiting for readiness.
 
    If the socket function is interrupted by a signal (failed with EINTR): retry
    the function, except if the signal handler raised an exception (PEP 475).
@@ -974,13 +974,15 @@ sock_call_ex(PySocketSockObject *s,
     /* sock_call() must be called with a thread state. */
     _Py_AssertHoldsTstate();
 
-    /* outer loop to retry select() when select() is interrupted by a signal
-       or to retry select()+sock_func() on false positive (see above) */
+    /* Retry the wait after EINTR, or wait for readiness if the socket
+       operation would block. */
     while (1) {
 #if defined(__linux__) && defined(MSG_DONTWAIT)
-        /* Charge the first send to the same deadline as any later poll.
-           On EAGAIN, the next iteration uses the normal readiness path. */
-        if (has_timeout && !deadline_initialized && sock_func == sock_try_send_impl) {
+        /* Start the deadline before the first send so that a retry
+           waits only for the remaining time. */
+        if (has_timeout && !deadline_initialized
+            && sock_func == sock_try_send_impl)
+        {
             deadline = _PyDeadline_Init(timeout);
             deadline_initialized = 1;
         }
@@ -1077,13 +1079,9 @@ sock_call_ex(PySocketSockObject *s,
 
         if (s->sock_timeout > 0
             && (CHECK_ERRNO(EWOULDBLOCK) || CHECK_ERRNO(EAGAIN))) {
-            /* False positive: sock_func() failed with EWOULDBLOCK or EAGAIN.
-
-               For example, select() could indicate a socket is ready for
-               reading, but the data then discarded by the OS because of a
-               wrong checksum.
-
-               Loop on select() to recheck for socket readiness. */
+            /* The first send may have skipped the readiness check.
+               Even after select(), the socket may no longer be ready.
+               For example, the OS may discard data with a bad checksum. */
             continue;
         }
 
@@ -4688,31 +4686,37 @@ static int
 sock_try_send_impl(PySocketSockObject *s, void *data)
 {
     struct sock_send *ctx = data;
-    /* Another descriptor may have changed the shared blocking mode. */
+
+    /* A duplicate descriptor may have put the socket in blocking mode. */
     ctx->flags |= MSG_DONTWAIT;
     return sock_send_impl(s, data);
 }
 #endif
 
+/* Only the first send in sendall() can skip the readiness check.
+   After a partial write, wait for space before sending the rest. */
 static int
 sock_send_call(PySocketSockObject *s, struct sock_send *ctx, PyTime_t timeout,
                int first)
 {
     int (*func)(PySocketSockObject *, void *) = sock_send_impl;
+
 #if defined(__linux__) && defined(MSG_DONTWAIT)
     if (first && timeout > 0 && ctx->len > 0 && ctx->flags == 0 &&
         s->sock_type == SOCK_STREAM &&
         (s->sock_family == AF_INET || s->sock_family == AF_INET6 ||
-         s->sock_family == AF_UNIX)) {
-        /* tp_alloc zeroes the hint. A stale hint after reinitialization
-           can only cause an extra readiness check before a full write. */
+         s->sock_family == AF_UNIX))
+    {
+        /* tp_alloc clears the hint. Relaxed access suffices because a
+           stale value only affects whether we poll before sending. */
         int poll_first = _Py_atomic_load_uint8_relaxed(&s->poll_first);
         if (!poll_first) {
             func = sock_try_send_impl;
         }
         int rc = sock_call_ex(s, 1, func, ctx, 0, NULL, timeout);
-        /* A successful retry after EAGAIN already waited for space.
-           Predict pressure only after a short first write or failure. */
+
+        /* A full write clears the hint even if it followed EAGAIN,
+           since we already waited for space in that case. */
         int next = rc < 0 || ctx->result < ctx->len;
         if (next != poll_first) {
             _Py_atomic_store_uint8_relaxed(&s->poll_first, next);
@@ -4815,9 +4819,9 @@ _socket_socket_sendall_impl(PySocketSockObject *s, Py_buffer *pbuf,
         ctx.buf = buf;
         ctx.len = len;
         ctx.flags = flags;
-        /* After a partial write, wait for space before retrying. */
-        if (sock_send_call(s, &ctx, timeout, buf == pbuf->buf) < 0)
+        if (sock_send_call(s, &ctx, timeout, buf == pbuf->buf) < 0) {
             goto done;
+        }
         n = ctx.result;
         assert(n >= 0);
 
