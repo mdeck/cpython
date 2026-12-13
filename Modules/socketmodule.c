@@ -1112,9 +1112,6 @@ init_sockobject(socket_state *state, PySocketSockObject *s,
                 SOCKET_T fd, int family, int type, int proto)
 {
     set_sock_fd(s, fd);
-#ifdef __linux__
-    _Py_atomic_store_uint8_relaxed(&s->poll_first, 0);
-#endif
     s->sock_family = family;
 
     s->sock_type = type;
@@ -4707,7 +4704,8 @@ sock_send_call(PySocketSockObject *s, struct sock_send *ctx, PyTime_t timeout,
         s->sock_type == SOCK_STREAM &&
         (s->sock_family == AF_INET || s->sock_family == AF_INET6 ||
          s->sock_family == AF_UNIX)) {
-        /* A stale hint can only change whether we poll before sending. */
+        /* tp_alloc zeroes the hint. A stale hint after reinitialization
+           can only cause an extra readiness check before a full write. */
         int poll_first = _Py_atomic_load_uint8_relaxed(&s->poll_first);
         if (!poll_first) {
             func = sock_try_send_impl;
