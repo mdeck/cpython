@@ -1681,6 +1681,7 @@ class TestCopy(BaseTest, unittest.TestCase):
                                    shutil.copyfile, TESTFN, TESTFN2)
             self.assertRaisesRegex(shutil.SpecialFileError, 'is a named pipe',
                                    shutil.copyfile, __file__, TESTFN)
+            self.assertRaises(SameFileError, shutil.copyfile, TESTFN, TESTFN)
         finally:
             os.remove(TESTFN)
 
@@ -1784,6 +1785,38 @@ class TestCopy(BaseTest, unittest.TestCase):
         self.assertRaises(Error, shutil.copyfile, src_file, src_file)
         # Make sure file is not corrupted.
         self.assertEqual(read_file(src_file), 'foo')
+
+    def test_copyfile_stale_direntry(self):
+        directory = self.mkdtemp()
+        path = os.path.join(directory, 'file')
+        create_file(path, 'old')
+        with os.scandir(directory) as entries:
+            entry = next(entries)
+            entry.stat()
+        os.rename(path, path + '.old')
+        create_file(path, 'new')
+
+        self.assertRaises(SameFileError, shutil.copyfile, entry, path)
+        self.assertRaises(SameFileError, shutil.copyfile, path, entry)
+        self.assertEqual(read_file(path), 'new')
+
+    def test_copyfile_transient_stat_error(self):
+        path = os.path.join(self.mkdtemp(), 'file')
+        create_file(path, 'data')
+
+        class FlakyPath:
+            def __init__(self):
+                self.failed = False
+
+            def __fspath__(self):
+                if not self.failed:
+                    self.failed = True
+                    raise OSError
+                return path
+
+        self.assertRaises(SameFileError, shutil.copyfile, FlakyPath(), path)
+        self.assertRaises(SameFileError, shutil.copyfile, path, FlakyPath())
+        self.assertEqual(read_file(path), 'data')
 
     @unittest.skipIf(MACOS or SOLARIS or _winapi, 'On MACOS, Solaris and Windows the errors are not confusing (though different)')
     # gh-92670: The test uses a trailing slash to force the OS consider

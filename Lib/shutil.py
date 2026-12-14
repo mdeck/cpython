@@ -285,6 +285,19 @@ def _stat(fn):
 def _islink(fn):
     return fn.is_symlink() if isinstance(fn, os.DirEntry) else os.path.islink(fn)
 
+def _stat_for_copy(fn):
+    # DirEntry.stat() may be stale or lack file identity on Windows.
+    try:
+        return os.stat(fn)
+    except OSError:
+        # As before, give the special file check a second chance if the
+        # same-file check failed. Opening a named pipe could block.
+        pass
+    try:
+        return os.stat(fn)
+    except OSError:
+        return None
+
 def copyfile(src, dst, *, follow_symlinks=True):
     """Copy data from src to dst in the most efficient way possible.
 
@@ -294,20 +307,18 @@ def copyfile(src, dst, *, follow_symlinks=True):
     """
     sys.audit("shutil.copyfile", src, dst)
 
-    if _samefile(src, dst):
+    src_stat = _stat_for_copy(src)
+    dst_stat = _stat_for_copy(dst)
+    if (src_stat is not None and dst_stat is not None and
+            os.path.samestat(src_stat, dst_stat)):
         raise SameFileError("{!r} and {!r} are the same file".format(src, dst))
 
-    copy_symlink = not follow_symlinks and _islink(src)
-    file_size = 0
-    for i, fn in enumerate([src, dst]):
-        if copy_symlink and i == 0:
-            continue
-        try:
-            st = _stat(fn)
-        except OSError:
-            # File most likely does not exist
-            pass
-        else:
+    copy_symlink = not follow_symlinks and os.path.islink(src)
+    if copy_symlink:
+        src_stat = None
+    file_size = src_stat.st_size if _WINDOWS and src_stat is not None else 0
+    for fn, st in ((src, src_stat), (dst, dst_stat)):
+        if st is not None:
             if stat.S_ISFIFO(st.st_mode):
                 fn = fn.path if isinstance(fn, os.DirEntry) else fn
                 raise SpecialFileError("`%s` is a named pipe" % fn)
@@ -320,8 +331,6 @@ def copyfile(src, dst, *, follow_symlinks=True):
             elif stat.S_ISCHR(st.st_mode):
                 fn = fn.path if isinstance(fn, os.DirEntry) else fn
                 raise SpecialFileError("`%s` is a character device" % fn)
-            if _WINDOWS and i == 0:
-                file_size = st.st_size
 
     if copy_symlink:
         os.symlink(os.readlink(src), dst)
