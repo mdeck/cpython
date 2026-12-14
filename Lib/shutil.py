@@ -282,9 +282,6 @@ def _samefile(src, dst):
 def _stat(fn):
     return fn.stat() if isinstance(fn, os.DirEntry) else os.stat(fn)
 
-def _islink(fn):
-    return fn.is_symlink() if isinstance(fn, os.DirEntry) else os.path.islink(fn)
-
 def _stat_for_copy(fn):
     # DirEntry.stat() may be stale or lack file identity on Windows.
     try:
@@ -305,6 +302,11 @@ def copyfile(src, dst, *, follow_symlinks=True):
     symlink will be created instead of copying the file it points to.
 
     """
+    _copyfile(src, dst, follow_symlinks)
+    return dst
+
+def _copyfile(src, dst, follow_symlinks):
+    # Return the source stat result for copy() and copy2(), if available.
     sys.audit("shutil.copyfile", src, dst)
 
     src_stat = _stat_for_copy(src)
@@ -342,7 +344,7 @@ def copyfile(src, dst, *, follow_symlinks=True):
                     if _HAS_FCOPYFILE:
                         try:
                             _fastcopy_fcopyfile(fsrc, fdst, posix._COPYFILE_DATA)
-                            return dst
+                            return src_stat
                         except _GiveupOnFastCopy:
                             pass
                     # Linux / Android / Solaris
@@ -351,20 +353,20 @@ def copyfile(src, dst, *, follow_symlinks=True):
                         if _USE_CP_COPY_FILE_RANGE:
                             try:
                                 _fastcopy_copy_file_range(fsrc, fdst)
-                                return dst
+                                return src_stat
                             except _GiveupOnFastCopy:
                                 pass
                         if _USE_CP_SENDFILE:
                             try:
                                 _fastcopy_sendfile(fsrc, fdst)
-                                return dst
+                                return src_stat
                             except _GiveupOnFastCopy:
                                 pass
                     # Windows, see:
                     # https://github.com/python/cpython/pull/7160#discussion_r195405230
                     elif _WINDOWS and file_size > 0:
                         _copyfileobj_readinto(fsrc, fdst, min(file_size, COPY_BUFSIZE))
-                        return dst
+                        return src_stat
 
                     copyfileobj(fsrc, fdst)
 
@@ -375,7 +377,7 @@ def copyfile(src, dst, *, follow_symlinks=True):
                 else:
                     raise
 
-    return dst
+    return src_stat
 
 def copymode(src, dst, *, follow_symlinks=True):
     """Copy mode bits from src to dst.
@@ -385,22 +387,26 @@ def copymode(src, dst, *, follow_symlinks=True):
     (e.g. Linux) this method does nothing.
 
     """
+    _copymode(src, dst, follow_symlinks)
+
+def _copymode(src, dst, follow_symlinks, st=None):
     sys.audit("shutil.copymode", src, dst)
 
-    if not follow_symlinks and _islink(src) and os.path.islink(dst):
+    if not follow_symlinks and os.path.islink(src) and os.path.islink(dst):
         if hasattr(os, 'lchmod'):
             stat_func, chmod_func = os.lstat, os.lchmod
         else:
             return
     else:
-        stat_func = _stat
+        stat_func = _stat if follow_symlinks else os.stat
         if os.name == 'nt' and os.path.islink(dst):
             def chmod_func(*args):
                 os.chmod(*args, follow_symlinks=True)
         else:
             chmod_func = os.chmod
 
-    st = stat_func(src)
+    if st is None:
+        st = stat_func(src)
     chmod_func(dst, stat.S_IMODE(st.st_mode))
 
 if hasattr(os, 'listxattr'):
@@ -443,13 +449,16 @@ def copystat(src, dst, *, follow_symlinks=True):
     If the optional flag `follow_symlinks` is not set, symlinks aren't
     followed if and only if both `src` and `dst` are symlinks.
     """
+    _copystat(src, dst, follow_symlinks)
+
+def _copystat(src, dst, follow_symlinks, st=None):
     sys.audit("shutil.copystat", src, dst)
 
     def _nop(*args, ns=None, follow_symlinks=None):
         pass
 
     # follow symlinks (aka don't not follow symlinks)
-    follow = follow_symlinks or not (_islink(src) and os.path.islink(dst))
+    follow = follow_symlinks or not (os.path.islink(src) and os.path.islink(dst))
     if follow:
         # use the real function if it exists
         def lookup(name):
@@ -463,10 +472,11 @@ def copystat(src, dst, *, follow_symlinks=True):
                 return fn
             return _nop
 
-    if isinstance(src, os.DirEntry):
-        st = src.stat(follow_symlinks=follow)
-    else:
-        st = lookup("stat")(src, follow_symlinks=follow)
+    if st is None:
+        if follow_symlinks and isinstance(src, os.DirEntry):
+            st = src.stat()
+        else:
+            st = lookup("stat")(src, follow_symlinks=follow)
     mode = stat.S_IMODE(st.st_mode)
     lookup("utime")(dst, ns=(st.st_atime_ns, st.st_mtime_ns),
         follow_symlinks=follow)
@@ -511,8 +521,12 @@ def copy(src, dst, *, follow_symlinks=True):
     """
     if os.path.isdir(dst):
         dst = os.path.join(dst, os.path.basename(src))
-    copyfile(src, dst, follow_symlinks=follow_symlinks)
-    copymode(src, dst, follow_symlinks=follow_symlinks)
+    if isinstance(src, os.DirEntry):
+        st = _copyfile(src, dst, follow_symlinks)
+        _copymode(src, dst, follow_symlinks, st)
+    else:
+        copyfile(src, dst, follow_symlinks=follow_symlinks)
+        copymode(src, dst, follow_symlinks=follow_symlinks)
     return dst
 
 def copy2(src, dst, *, follow_symlinks=True):
@@ -551,8 +565,13 @@ def copy2(src, dst, *, follow_symlinks=True):
             else:
                 raise
 
-    copyfile(src, dst, follow_symlinks=follow_symlinks)
-    copystat(src, dst, follow_symlinks=follow_symlinks)
+    if isinstance(src, os.DirEntry):
+        # Preserve the access time from before the file was read.
+        st = _copyfile(src, dst, follow_symlinks)
+        _copystat(src, dst, follow_symlinks, st)
+    else:
+        copyfile(src, dst, follow_symlinks=follow_symlinks)
+        copystat(src, dst, follow_symlinks=follow_symlinks)
     return dst
 
 def ignore_patterns(*patterns):

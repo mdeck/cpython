@@ -1018,6 +1018,20 @@ class TestCopyTree(BaseTest, unittest.TestCase):
 
         self.assertEqual(len(invocations), 9)
 
+    @unittest.skipUnless(hasattr(os, 'utime'), 'requires os.utime')
+    def test_copytree_file_atime(self):
+        directory = self.mkdtemp()
+        src = os.path.join(directory, 'src')
+        dst = os.path.join(directory, 'dst')
+        os.mkdir(src)
+        path = os.path.join(src, 'file')
+        create_file(path, 'data')
+        os.utime(path, (1_000_000_000, 1_200_000_000))
+        atime = os.stat(path).st_atime
+
+        shutil.copytree(src, dst)
+        self.assertEqual(os.stat(os.path.join(dst, 'file')).st_atime, atime)
+
     def test_copytree_retains_permissions(self):
         tmp_dir = self.mkdtemp()
         src_dir = os.path.join(tmp_dir, 'source')
@@ -1799,6 +1813,30 @@ class TestCopy(BaseTest, unittest.TestCase):
         self.assertRaises(SameFileError, shutil.copyfile, entry, path)
         self.assertRaises(SameFileError, shutil.copyfile, path, entry)
         self.assertEqual(read_file(path), 'new')
+
+    @os_helper.skip_unless_symlink
+    @os_helper.skip_unless_working_chmod
+    def test_copy_stale_direntry_symlink(self):
+        directory = self.mkdtemp()
+        src = os.path.join(directory, 'src')
+        target = os.path.join(directory, 'target')
+        create_file(src)
+        os.chmod(src, 0o644)
+        with os.scandir(directory) as entries:
+            entry = next(entries)
+            entry.stat()
+        os.unlink(src)
+        create_file(target)
+        os.symlink(target, src)
+
+        for copy in (shutil.copy, shutil.copy2):
+            with self.subTest(copy=copy):
+                os.chmod(target, 0o600)
+                mode = os.stat(target).st_mode
+                dst = os.path.join(directory, copy.__name__)
+                copy(entry, dst, follow_symlinks=False)
+                self.assertTrue(os.path.islink(dst))
+                self.assertEqual(os.stat(target).st_mode, mode)
 
     def test_copyfile_transient_stat_error(self):
         path = os.path.join(self.mkdtemp(), 'file')
