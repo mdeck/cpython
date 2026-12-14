@@ -1,0 +1,2 @@
+Speed up reading ZIP members in :mod:`zipfile` by avoiding a call to
+``tell()`` after each read from the underlying file.
