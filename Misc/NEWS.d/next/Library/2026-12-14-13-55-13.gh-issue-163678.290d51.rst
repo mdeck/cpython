@@ -1,0 +1,2 @@
+Speed up reading messages line by line through :meth:`mailbox.mbox.get_file`
+by avoiding a call to ``tell()`` after each read.
