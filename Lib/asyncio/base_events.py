@@ -2089,13 +2089,15 @@ class BaseEventLoop(events.AbstractEventLoop):
             # Ensure that `end_time` is strictly increasing
             # when the clock resolution is too small.
             end_time = now + max(constants.CLOCK_RESOLUTION, math.ulp(now))
-            while self._scheduled:
+            while True:
                 handle = self._scheduled[0]
                 if handle._when >= end_time:
                     break
                 handle = heapq.heappop(self._scheduled)
                 handle._scheduled = False
                 self._ready.append(handle)
+                if not self._scheduled:
+                    break
 
         # This is the only place where callbacks are actually *called*.
         # All other places just add them to ready.
